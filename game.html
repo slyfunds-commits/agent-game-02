@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Dodge Rush — one prompt, one game</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #0b0714; overflow: hidden; }
+  body { touch-action: none; -webkit-user-select: none; user-select: none; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+"use strict";
+// Dodge Rush — built from ONE prompt:
+// "Build a complete portrait arcade dodger game called Dodge Rush as one
+// self-contained HTML file: a little ship I steer left and right with arrow
+// keys or touch, asteroids falling faster over time, 3 asteroid types, star
+// pickups worth 50 points, a shield pickup, score and best score on screen,
+// game over and restart with one key. Canvas, no libraries, no internet needed."
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+// Logical portrait playfield; canvas scales to the window.
+const W = 540, H = 960;
+let scale = 1, dpr = 1;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(window.innerWidth * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  canvas.style.width = window.innerWidth + "px";
+  canvas.style.height = window.innerHeight + "px";
+  scale = Math.min(canvas.width / W, canvas.height / H);
+}
+window.addEventListener("resize", resize);
+resize();
+
+// ---- state ----
+let state = "title"; // title | playing | over
+let overTimer = 0; // auto mode: seconds since game over (auto-restart)
+let score = 0, best = 0, streak = 0, streakTimer = 0;
+let elapsed = 0, spawnT = 0, starT = 0, shieldT = 0;
+let shield = false, invuln = 0, trauma = 0, flash = 0;
+let asteroids = [], stars = [], shields = [], parts = [], floats = [];
+let keys = {};
+let touchX = null;
+let auto = new URLSearchParams(location.search).get("auto") === "1";
+
+try { best = parseInt(localStorage.getItem("dodge-rush-best") || "0", 10) || 0; } catch (e) { best = 0; }
+
+const ship = { x: W / 2, y: H - 130, vx: 0, r: 22 };
+
+function reset() {
+  score = 0; streak = 0; streakTimer = 0; elapsed = 0; overTimer = 0;
+  spawnT = 0; starT = 1.2; shieldT = 9;
+  shield = false; invuln = 0; trauma = 0; flash = 0;
+  asteroids = []; stars = []; shields = []; parts = []; floats = [];
+  ship.x = W / 2; ship.vx = 0;
+  state = "playing";
+}
+
+function saveBest() {
+  if (score > best) {
+    best = Math.floor(score);
+    try { localStorage.setItem("dodge-rush-best", String(best)); } catch (e) {}
+  }
+}
+
+// ---- spawning ----
+const ASTEROIDS = [
+  { name: "PEBBLE", r: 16, speed: 300, color: "#9aa3b2", score: 0 },
+  { name: "ROCK",   r: 34, speed: 170, color: "#b0724a", score: 0 },
+  { name: "MINE",   r: 22, speed: 380, color: "#ff4d5e", score: 0 },
+];
+
+function spawnAsteroid() {
+  const t = ASTEROIDS[(Math.random() * ASTEROIDS.length) | 0];
+  const speedMul = 1 + elapsed / 45; // ramps forever
+  asteroids.push({
+    type: t, x: 30 + Math.random() * (W - 60), y: -50,
+    vy: t.speed * speedMul * (0.85 + Math.random() * 0.3),
+    vx: (Math.random() - 0.5) * 40, rot: Math.random() * Math.PI * 2,
+    vr: (Math.random() - 0.5) * 2.5, pulse: Math.random() * Math.PI * 2,
+  });
+}
+function spawnStar() {
+  stars.push({ x: 30 + Math.random() * (W - 60), y: -30, vy: 200, rot: 0, vr: 2 });
+}
+function spawnShield() {
+  shields.push({ x: 30 + Math.random() * (W - 60), y: -30, vy: 190, rot: 0, vr: 1.2 });
+}
+
+// ---- fx ----
+function burst(x, y, color, n, spd) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, v = spd * (0.3 + Math.random() * 0.7);
+    parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 0.5 + Math.random() * 0.4, t: 0, color, r: 2 + Math.random() * 4 });
+  }
+}
+function addFloat(x, y, text, color) { floats.push({ x, y, text, color, t: 0, life: 1.1 }); }
+function shake(amount) { trauma = Math.min(1, trauma + amount); }
+
+// ---- input ----
+window.addEventListener("keydown", (e) => {
+  keys[e.code] = true;
+  if (e.code === "Space" || e.code === "Enter" || e.code === "KeyR") {
+    if (state !== "playing") reset();
+    e.preventDefault();
+  }
+  if (e.code === "ArrowLeft" || e.code === "ArrowRight") e.preventDefault();
+});
+window.addEventListener("keyup", (e) => { keys[e.code] = false; });
+function touchPos(e) {
+  const t = e.touches[0];
+  const rect = canvas.getBoundingClientRect();
+  return (t.clientX - rect.left) / rect.width * W;
+}
+canvas.addEventListener("touchstart", (e) => {
+  touchX = touchPos(e);
+  if (state !== "playing") reset();
+  e.preventDefault();
+}, { passive: false });
+canvas.addEventListener("touchmove", (e) => { touchX = touchPos(e); e.preventDefault(); }, { passive: false });
+canvas.addEventListener("touchend", () => { touchX = null; });
+canvas.addEventListener("mousedown", (e) => {
+  const rect = canvas.getBoundingClientRect();
+  touchX = (e.clientX - rect.left) / rect.width * W;
+  if (state !== "playing") reset();
+});
+canvas.addEventListener("mousemove", (e) => {
+  if (touchX !== null) {
+    const rect = canvas.getBoundingClientRect();
+    touchX = (e.clientX - rect.left) / rect.width * W;
+  }
+});
+canvas.addEventListener("mouseup", () => { touchX = null; });
+
+// ---- autopilot (for the recorded playthrough: real game loop, real inputs) ----
+function autoSteer(dt) {
+  // Find the most dangerous asteroid above the ship; dodge it, chase stars.
+  let threat = null, threatScore = -1;
+  for (const a of asteroids) {
+    if (a.y < ship.y && a.y > ship.y - 420) {
+      const danger = (a.y - (ship.y - 420)) / 420 + (a.type.r / 40);
+      if (danger > threatScore) { threatScore = danger; threat = a; }
+    }
+  }
+  let target = ship.x;
+  if (threat) {
+    const dx = ship.x - threat.x;
+    target = ship.x + (dx >= 0 ? 120 : -120);
+    if (Math.abs(dx) < 30) target = ship.x + (ship.x < W / 2 ? 140 : -140);
+  }
+  let star = null;
+  for (const s of stars) if (s.y < ship.y && (!star || s.y > star.y)) star = s;
+  if (star && (!threat || Math.abs(star.x - ship.x) < 160)) target = star.x;
+  target = Math.max(30, Math.min(W - 30, target));
+  const diff = target - ship.x;
+  ship.vx = Math.max(-520, Math.min(520, diff * 6));
+  ship.x += ship.vx * dt;
+}
+
+// ---- update ----
+function update(dt) {
+  elapsed += dt;
+  score += dt * 10; // survival points
+  if (streakTimer > 0) { streakTimer -= dt; if (streakTimer <= 0) streak = 0; }
+
+  // steering
+  if (auto) {
+    autoSteer(dt);
+  } else if (touchX !== null) {
+    const diff = touchX - ship.x;
+    ship.vx = Math.max(-560, Math.min(560, diff * 8));
+    ship.x += ship.vx * dt;
+  } else {
+    const accel = 2400;
+    if (keys["ArrowLeft"]) ship.vx -= accel * dt;
+    if (keys["ArrowRight"]) ship.vx += accel * dt;
+    ship.vx *= Math.pow(0.12, dt); // friction
+    ship.x += ship.vx * dt;
+  }
+  ship.x = Math.max(26, Math.min(W - 26, ship.x));
+  if (invuln > 0) invuln -= dt;
+  if (trauma > 0) trauma = Math.max(0, trauma - dt * 1.6);
+  if (flash > 0) flash = Math.max(0, flash - dt * 2.2);
+
+  // spawns
+  spawnT -= dt;
+  const interval = Math.max(0.28, 0.85 - elapsed / 60);
+  if (spawnT <= 0) { spawnAsteroid(); spawnT = interval * (0.7 + Math.random() * 0.6); }
+  starT -= dt; if (starT <= 0) { spawnStar(); starT = 1.6 + Math.random() * 1.6; }
+  shieldT -= dt; if (shieldT <= 0) { spawnShield(); shieldT = 14 + Math.random() * 8; }
+
+  // asteroids
+  for (let i = asteroids.length - 1; i >= 0; i--) {
+    const a = asteroids[i];
+    a.y += a.vy * dt; a.x += a.vx * dt; a.rot += a.vr * dt; a.pulse += dt * 4;
+    if (a.x < 20 || a.x > W - 20) a.vx *= -1;
+    if (a.y > H + 60) { asteroids.splice(i, 1); continue; }
+    const d = Math.hypot(a.x - ship.x, a.y - ship.y);
+    if (d < a.type.r + ship.r - 6) {
+      if (invuln > 0) continue;
+      // near-miss check first: grazing counts before the hit registers
+      if (shield) {
+        shield = false; invuln = 1.6;
+        burst(a.x, a.y, "#7df9ff", 26, 320); shake(0.7); flash = 0.5;
+        addFloat(ship.x, ship.y - 50, "SHIELD DOWN!", "#7df9ff");
+        asteroids.splice(i, 1);
+      } else {
+        burst(ship.x, ship.y, "#ff9a3d", 42, 420);
+        burst(ship.x, ship.y, "#ff4d5e", 26, 300);
+        shake(1); flash = 1;
+        saveBest();
+        state = "over";
+        return;
+      }
+    } else if (d < a.type.r + ship.r + 14 && invuln <= 0) {
+      // near miss: it passed within a hair
+      if (!a.grazed) {
+        a.grazed = true; score += 10; streak += 1; streakTimer = 3;
+        addFloat(ship.x, ship.y - 56, "NEAR MISS +10", "#ffe14d");
+      }
+    }
+  }
+  // stars
+  for (let i = stars.length - 1; i >= 0; i--) {
+    const s = stars[i];
+    s.y += s.vy * dt; s.rot += s.vr * dt;
+    if (s.y > H + 40) { stars.splice(i, 1); continue; }
+    if (Math.hypot(s.x - ship.x, s.y - ship.y) < 34) {
+      score += 50; streak += 1; streakTimer = 3;
+      burst(s.x, s.y, "#ffe14d", 18, 260);
+      addFloat(s.x, s.y - 20, "+50", "#ffe14d");
+      stars.splice(i, 1);
+    }
+  }
+  // shields
+  for (let i = shields.length - 1; i >= 0; i--) {
+    const s = shields[i];
+    s.y += s.vy * dt; s.rot += s.vr * dt;
+    if (s.y > H + 40) { shields.splice(i, 1); continue; }
+    if (Math.hypot(s.x - ship.x, s.y - ship.y) < 36) {
+      shield = true; invuln = 1.2;
+      burst(s.x, s.y, "#7df9ff", 22, 280);
+      addFloat(s.x, s.y - 20, "SHIELD UP", "#7df9ff");
+      shields.splice(i, 1);
+    }
+  }
+  // particles + floats
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 60 * dt;
+    if (p.t >= p.life) parts.splice(i, 1);
+  }
+  for (let i = floats.length - 1; i >= 0; i--) {
+    const f = floats[i];
+    f.t += dt; f.y -= 42 * dt;
+    if (f.t >= f.life) floats.splice(i, 1);
+  }
+}
+
+// ---- draw ----
+function drawStarShape(x, y, r, rot) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const ang = rot + i * Math.PI / 5 - Math.PI / 2;
+    const rr = i % 2 === 0 ? r : r * 0.45;
+    const px = x + Math.cos(ang) * rr, py = y + Math.sin(ang) * rr;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+
+function draw() {
+  ctx.setTransform(scale, 0, 0, scale, (canvas.width - W * scale) / 2, (canvas.height - H * scale) / 2);
+  // shake
+  const sh = trauma * trauma * 14;
+  const shx = (Math.random() - 0.5) * sh, shy = (Math.random() - 0.5) * sh;
+  ctx.translate(shx, shy);
+
+  // space background
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, "#12082b"); bg.addColorStop(0.55, "#1b0f3c"); bg.addColorStop(1, "#0b0714");
+  ctx.fillStyle = bg; ctx.fillRect(-20, -20, W + 40, H + 40);
+  ctx.fillStyle = "rgba(255,255,255,0.7)";
+  for (let i = 0; i < 70; i++) {
+    const sx = (i * 97.3) % W, sy = ((i * 173.1) % H + elapsed * (20 + (i % 5) * 12)) % H;
+    ctx.globalAlpha = 0.25 + (i % 3) * 0.2;
+    ctx.fillRect(sx, sy, 2, 2 + (i % 3));
+  }
+  ctx.globalAlpha = 1;
+
+  // speed lines at high speed
+  if (elapsed > 20 && state === "playing") {
+    ctx.strokeStyle = "rgba(255,255,255,0.10)";
+    ctx.lineWidth = 2;
+    for (let i = 0; i < 8; i++) {
+      const lx = (i * 67.7 + 20) % W;
+      const ly = ((i * 211.3) % H + elapsed * 500) % H;
+      ctx.beginPath(); ctx.moveTo(lx, ly); ctx.lineTo(lx, ly + 46); ctx.stroke();
+    }
+  }
+
+  // stars
+  for (const s of stars) {
+    ctx.save(); ctx.translate(s.x, s.y); ctx.rotate(s.rot);
+    ctx.fillStyle = "#ffe14d";
+    drawStarShape(0, 0, 15, 0); ctx.fill();
+    ctx.fillStyle = "#fff7c0"; drawStarShape(0, 0, 7, 0.4); ctx.fill();
+    ctx.restore();
+  }
+  // shield pickups
+  for (const s of shields) {
+    ctx.save(); ctx.translate(s.x, s.y); ctx.rotate(s.rot);
+    ctx.strokeStyle = "#7df9ff"; ctx.lineWidth = 3;
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const a = i * Math.PI / 3;
+      const px = Math.cos(a) * 17, py = Math.sin(a) * 17;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath(); ctx.stroke();
+    ctx.fillStyle = "#7df9ff"; ctx.font = "bold 16px sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText("S", 0, 1);
+    ctx.restore();
+  }
+  // asteroids
+  for (const a of asteroids) {
+    ctx.save(); ctx.translate(a.x, a.y); ctx.rotate(a.rot);
+    if (a.type.name === "MINE") {
+      ctx.fillStyle = "#ff4d5e";
+      ctx.beginPath();
+      for (let i = 0; i < 8; i++) {
+        const ang = i * Math.PI / 4;
+        const rr = i % 2 === 0 ? a.type.r + 8 : a.type.r - 4;
+        const px = Math.cos(ang) * rr, py = Math.sin(ang) * rr;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "#fff";
+      const blink = 0.5 + 0.5 * Math.sin(a.pulse);
+      ctx.globalAlpha = 0.4 + blink * 0.6;
+      ctx.beginPath(); ctx.arc(0, 0, 6, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.fillStyle = a.type.color;
+      ctx.beginPath();
+      for (let i = 0; i < 9; i++) {
+        const ang = i * Math.PI * 2 / 9;
+        const rr = a.type.r * (0.85 + 0.15 * Math.sin(i * 2.7 + 1));
+        const px = Math.cos(ang) * rr, py = Math.sin(ang) * rr;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "rgba(0,0,0,0.25)";
+      ctx.beginPath(); ctx.arc(-a.type.r * 0.3, -a.type.r * 0.25, a.type.r * 0.28, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(a.type.r * 0.35, a.type.r * 0.3, a.type.r * 0.2, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+  // particles
+  for (const p of parts) {
+    ctx.globalAlpha = Math.max(0, 1 - p.t / p.life);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // ship
+  if (state !== "over") {
+    const blink = invuln > 0 && Math.floor(invuln * 12) % 2 === 0;
+    ctx.save(); ctx.translate(ship.x, ship.y);
+    if (!blink) {
+      // engine flame
+      const fl = 16 + Math.random() * 14;
+      ctx.fillStyle = "#ff9a3d";
+      ctx.beginPath(); ctx.moveTo(-8, 16); ctx.lineTo(0, 16 + fl); ctx.lineTo(8, 16); ctx.closePath(); ctx.fill();
+      // hull
+      const grad = ctx.createLinearGradient(0, -24, 0, 18);
+      grad.addColorStop(0, "#8ef6ff"); grad.addColorStop(1, "#2b7de9");
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.moveTo(0, -26); ctx.lineTo(20, 16); ctx.lineTo(8, 10); ctx.lineTo(-8, 10); ctx.lineTo(-20, 16); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "#0b2545";
+      ctx.beginPath(); ctx.arc(0, -6, 7, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#bfefff";
+      ctx.beginPath(); ctx.arc(-2, -8, 3, 0, Math.PI * 2); ctx.fill();
+    }
+    if (shield) {
+      ctx.strokeStyle = "rgba(125,249,255,0.9)"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(0, -4, 36, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // floating texts
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  for (const f of floats) {
+    ctx.globalAlpha = Math.max(0, 1 - f.t / f.life);
+    ctx.font = "bold 26px sans-serif";
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+
+  // HUD
+  ctx.textAlign = "left"; ctx.textBaseline = "top";
+  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  ctx.fillRect(0, 0, W, 86);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 30px sans-serif";
+  ctx.fillText("SCORE " + Math.floor(score), 18, 14);
+  ctx.font = "bold 20px sans-serif";
+  ctx.fillStyle = "#bfefff";
+  ctx.fillText("BEST " + best, 18, 52);
+  if (streak >= 2) {
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#ffe14d";
+    ctx.font = "bold 24px sans-serif";
+    ctx.fillText("STREAK x" + streak, W - 18, 16);
+  }
+  if (shield) {
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#7df9ff";
+    ctx.font = "bold 20px sans-serif";
+    ctx.fillText("SHIELD", W - 18, 52);
+  }
+
+  // title / game over overlays
+  if (state === "title") {
+    ctx.fillStyle = "rgba(5,2,12,0.62)"; ctx.fillRect(-20, -20, W + 40, H + 40);
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#ffe14d"; ctx.font = "bold 64px sans-serif";
+    ctx.fillText("DODGE", W / 2, H / 2 - 130);
+    ctx.fillText("RUSH", W / 2, H / 2 - 60);
+    ctx.fillStyle = "#ffffff"; ctx.font = "24px sans-serif";
+    ctx.fillText("Steer with arrows or touch.", W / 2, H / 2 + 30);
+    ctx.fillText("Dodge the rocks. Grab the stars.", W / 2, H / 2 + 66);
+    ctx.fillStyle = "#7df9ff"; ctx.font = "bold 26px sans-serif";
+    ctx.fillText("Press SPACE or tap to start", W / 2, H / 2 + 130);
+  }
+  if (state === "over") {
+    ctx.fillStyle = "rgba(20,2,8,0.66)"; ctx.fillRect(-20, -20, W + 40, H + 40);
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#ff4d5e"; ctx.font = "bold 58px sans-serif";
+    ctx.fillText("GAME OVER", W / 2, H / 2 - 120);
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 34px sans-serif";
+    ctx.fillText("SCORE " + Math.floor(score), W / 2, H / 2 - 40);
+    ctx.fillStyle = "#ffe14d"; ctx.font = "24px sans-serif";
+    ctx.fillText("BEST " + best, W / 2, H / 2 + 6);
+    ctx.fillStyle = "#7df9ff"; ctx.font = "bold 26px sans-serif";
+    ctx.fillText("Press SPACE or tap to restart", W / 2, H / 2 + 70);
+  }
+
+  // hit flash
+  if (flash > 0) {
+    ctx.fillStyle = "rgba(255,80,80," + (flash * 0.35).toFixed(3) + ")";
+    ctx.fillRect(-20, -20, W + 40, H + 40);
+  }
+}
+
+// ---- main loop ----
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (state === "playing") update(dt);
+  // Auto mode restarts by itself after a death, so a recording shows the
+  // full death -> restart loop with no human input.
+  if (auto && state === "over") {
+    overTimer += dt;
+    if (overTimer > 1.2) reset();
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+if (auto) reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
